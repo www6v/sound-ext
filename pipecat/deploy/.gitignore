@@ -1,0 +1,14 @@
+# 虚拟环境与本地编译依赖
+.venv/
+.sysdeps/
+__pycache__/
+*.pyc
+
+# 本地配置（含 API Key，不要提交）
+local.config
+
+# 端到端验证产物
+e2e_output/
+
+# 兜底：万一有人再放一个 .env，也不要进版本库
+.env

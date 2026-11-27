@@ -1,0 +1,18 @@
+{
+  "venvPath": "pipecat/deploy",
+  "venv": ".venv",
+  "pythonVersion": "3.12",
+  "include": [
+    "pipecat/deploy/voice_assistant.py",
+    "pipecat/deploy/voice_assistant_verbose.py",
+    "pipecat/deploy/web_bot.py",
+    "pipecat/deploy/verify_web_mic.py",
+    "pipecat/deploy/e2e_test.py"
+  ],
+  "exclude": [
+    "**/.venv",
+    "**/.sysdeps",
+    "**/__pycache__",
+    "**/node_modules"
+  ]
+}

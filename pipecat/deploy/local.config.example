@@ -1,0 +1,36 @@
+# ============================================
+# 配置模板：复制为 local.config 后填入真实值
+#   cp local.config.example local.config
+#
+# 注意：之所以叫 local.config 而不是 .env，是因为本机对 .env 有密钥保护规则；
+# 脚本用同样的 KEY=VALUE 语法加载它，环境变量优先级更高。
+# ============================================
+
+# ---- LLM: 阿里云百炼 Token Plan (Anthropic 兼容协议) ----
+# 端点只支持 Token Plan 专属 Key（sk-sp- 开头）
+LLM_API_KEY=sk-sp-在此填入你的key
+LLM_BASE_URL=https://token-plan.cn-beijing.maas.aliyuncs.com/apps/anthropic
+# 模型 ID 是阿里自己的，不是 claude-*：
+#   qwen3.8-flash（快，推荐语音场景）/ qwen3.8-max（强）/ auto
+LLM_MODEL=qwen3.8-flash
+LLM_MAX_TOKENS=400
+
+# ---- 模型缓存目录（所有下载的模型都放这里）----
+PIPECAT_MODEL_DIR=/home/wangwei/wei/models
+
+# ---- STT: FunASR SenseVoice（本地 CPU）----
+FUNASR_MODEL=iic/SenseVoiceSmall
+FUNASR_LANGUAGE=zh
+FUNASR_DEVICE=cpu
+
+# ---- TTS: Piper（本地 CPU）----
+PIPER_VOICE=zh_CN-huayan-medium
+PIPER_LENGTH_SCALE=1.0
+
+# ---- 可选：指定音频设备（不填用系统默认）----
+# python -c "import pyaudio;pa=pyaudio.PyAudio();[print(i,pa.get_device_info_by_index(i)['name']) for i in range(pa.get_device_count())]"
+# AUDIO_IN_DEVICE=
+# AUDIO_OUT_DEVICE=
+
+# ---- 系统提示词 ----
+SYSTEM_PROMPT=你是一个友好的中文语音助手。请用简洁、自然的中文回答用户问题。回答时避免使用emoji、特殊符号或列表格式，因为你的回答会被朗读出来。

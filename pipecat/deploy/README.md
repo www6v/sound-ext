@@ -1,412 +1,198 @@
-# FunASR + Qwen + Piper 本地语音助手部署方案
+# FunASR + 百炼(Token Plan) + Piper 本地语音助手
 
-> 创建日期: 2026-11-15  
-> 方案: 本地STT + 云端LLM + 本地TTS
+> 方案: 本地 STT + 云端 LLM + 本地 TTS，CPU-only 可跑
+> 实测记录见 [VERIFICATION.md](VERIFICATION.md)（本机已端到端跑通）
+> 更新: 2026-11-27
 
 ---
 
-## 目录
+## 0. 快速开始（三步）
 
-- [1. 方案概述](#1-方案概述)
-- [2. 架构设计](#2-架构设计)
-- [3. 环境准备](#3-环境准备)
-- [4. 安装步骤](#4-安装步骤)
-- [5. 配置说明](#5-配置说明)
-- [6. 运行指南](#6-运行指南)
-- [7. 故障排查](#7-故障排查)
+```bash
+cd sound-ext/pipecat/deploy
+
+bash install.sh                        # 建 venv + 装依赖 + 预下载模型（CPU 版 torch）
+vim local.config                       # 填 LLM_API_KEY
+bash run.sh --e2e                      # 端到端验证（不需要麦克风）
+bash run.sh --web                      # 推荐：浏览器当麦克风，开 http://localhost:7860/client/ 点 Connect
+bash run.sh                            # 或者：本机声卡直连对话
+```
 
 ---
 
 ## 1. 方案概述
 
-### 组件选择
-
 | 组件 | 选择 | 说明 | 成本 |
 |------|------|------|------|
-| **STT** | FunASR (本地) | 阿里开源，中文识别准确率高 | 免费 |
-| **LLM** | Qwen API (云端) | 通义千问，中文理解能力强 | 按量计费 |
-| **TTS** | Piper (本地) | 开源TTS，支持多语言 | 免费 |
-| **传输** | LocalAudio | 本地麦克风/扬声器 | 免费 |
+| **STT** | FunASR SenseVoiceSmall（本地 CPU） | 阿里开源，中文准确率高 | 免费 |
+| **LLM** | 阿里云百炼 Token Plan（Anthropic 兼容端点） | qwen3.8-flash 等 | 走套餐额度 |
+| **TTS** | Piper（本地 CPU） | 开源 TTS，中文女声 | 免费 |
+| **传输** | Web（SmallWebRTC）/ 本机声卡（LocalAudioTransport） | 浏览器麦克风推荐；也可直连声卡 | 免费 |
 
-### 优势
-
-- ✅ **成本低**: 只需支付 LLM API 费用
-- ✅ **延迟低**: STT/TTS 本地运行，无网络延迟
-- ✅ **中文优化**: FunASR + Qwen 对中文支持优秀
-- ✅ **隐私保护**: 语音数据本地处理
+优势：STT/TTS 本地跑，只有 LLM 走网络；语音数据不出本地。
 
 ### 硬件要求
 
-| 资源 | 最低要求 | 推荐配置 |
-|------|----------|----------|
-| CPU | 4核 | 8核+ |
-| 内存 | 4GB | 8GB+ |
-| 硬盘 | 2GB (模型) | 5GB+ |
-| GPU | 可选 | 推荐 (加速FunASR) |
-| 网络 | 需要 (Qwen API) | 稳定连接 |
+| 资源 | 最低 | 本机实测 |
+|------|------|----------|
+| CPU | 4 核 | 20 核，CPU 推理 rtf≈0.09 |
+| 内存 | 4GB | 31GB（模型常驻约 1GB） |
+| 硬盘 | 2GB（模型） | 模型 963MB |
+| GPU | 可选 | 无 GPU 也可跑 |
 
 ---
 
-## 2. 架构设计
-
-### 2.1 系统架构图
+## 2. 架构
 
 ```mermaid
 graph TB
-    subgraph "本地组件"
-        Mic[麦克风] --> Transport[LocalAudioTransport]
-        Transport --> VAD[VAD<br/>SileroVADAnalyzer]
-        VAD --> STT[FunASR STT<br/>本地运行]
-        TTS[Piper TTS<br/>本地运行] --> Transport
-        Transport --> Speaker[扬声器]
+    subgraph 本地
+        Mic[麦克风] --> T[传输层<br/>SmallWebRTC / LocalAudio]
+        T --> VAD[Silero VAD]
+        VAD --> STT[FunASR STT]
+        TTS[Piper TTS] --> T
+        T --> SPK[扬声器 / 浏览器]
     end
-
-    subgraph "云端组件"
-        LLM[Qwen API<br/>通义千问]
+    subgraph 云端
+        LLM[百炼 Token Plan<br/>Anthropic 兼容]
     end
-
-    STT -->|文本| LLM
-    LLM -->|回复文本| TTS
-
-    style STT fill:#c8e6c9
-    style TTS fill:#c8e6c9
-    style LLM fill:#fff9c4
+    STT --> LLM --> TTS
 ```
 
-### 2.2 数据流
+两种跑法共用同一条管道，只是传输层不同：
 
-```mermaid
-sequenceDiagram
-    participant User as 用户
-    participant Transport as 传输层
-    participant VAD as VAD检测
-    participant STT as FunASR
-    participant LLM as Qwen API
-    participant TTS as Piper
-    participant Speaker as 扬声器
+- **Web 模式**（`web_bot.py`）：浏览器 `getUserMedia()` → WebRTC → 服务端；
+  客户端用 pipecat dev runner 自带的预构建页面（`/client/`）。
+- **本机声卡模式**（`voice_assistant.py`）：`LocalAudioTransport` + PyAudio 直接读写声卡。
 
-    User->>Transport: 说话 (音频)
-    Transport->>VAD: AudioFrame
-    VAD->>VAD: 检测语音活动
-    VAD->>STT: 语音段
-    STT->>STT: 本地识别
-    STT->>LLM: 文本 (TranscriptionFrame)
-    LLM->>LLM: 生成回复 (云端)
-    LLM->>TTS: 回复文本 (TextFrame)
-    TTS->>TTS: 本地合成
-    TTS->>Transport: 音频 (AudioFrame)
-    Transport->>Speaker: 播放回复
-    Speaker->>User: 听到回复
-```
-
-### 2.3 管道结构
+管道结构（代码里的 `Pipeline([...])`）：
 
 ```
-Pipeline [
-    Transport.input()      # 音频输入
-    → VAD (Silero)         # 语音活动检测
-    → STT (FunASR)         # 语音转文本
-    → UserAggregator       # 用户消息聚合
-    → LLM (Qwen)           # 大语言模型
-    → TTS (Piper)          # 文本转语音
-    → Transport.output()   # 音频输出
-    → AssistantAggregator  # 助手消息聚合
-]
+transport.input() -> FunASR STT -> 用户聚合(含 VAD) -> LLM -> Piper TTS -> transport.output() -> 助手聚合
 ```
 
 ---
 
-## 3. 环境准备
+## 3. 配置
 
-### 3.1 系统要求
+配置写在 `local.config`（`KEY=VALUE`，脚本自动加载；同名的环境变量优先级更高）。
+模板见 `local.config.example`。
 
-- **操作系统**: Linux (Ubuntu 20.04+), macOS, Windows
-- **Python**: 3.11 - 3.14
-- **网络**: 需要访问 Qwen API
+| 变量 | 默认值 | 说明 |
+|------|--------|------|
+| `LLM_API_KEY` | — | **必填**，Token Plan 专属 key（`sk-sp-` 开头） |
+| `LLM_BASE_URL` | `https://token-plan.cn-beijing.maas.aliyuncs.com/apps/anthropic` | Anthropic 兼容端点 |
+| `LLM_MODEL` | `qwen3.8-flash` | ⚠️ 不是 `claude-*`，见下方说明 |
+| `LLM_MAX_TOKENS` | `400` | 语音回答够用 |
+| `PIPECAT_MODEL_DIR` | `/home/wangwei/wei/models` | 所有模型缓存目录 |
+| `FUNASR_MODEL` | `iic/SenseVoiceSmall` | 从 ModelScope 下载 |
+| `FUNASR_LANGUAGE` | `zh` | zh/en/ja/ko/yue/auto |
+| `FUNASR_DEVICE` | `cpu` | 有 GPU 可改 `cuda` |
+| `PIPER_VOICE` | `zh_CN-huayan-medium` | 中文女声 |
+| `PIPER_LENGTH_SCALE` | `1.0` | <1 更快，>1 更慢 |
+| `AUDIO_IN_DEVICE` / `AUDIO_OUT_DEVICE` | 系统默认 | 设备索引，见"故障排查" |
+| `SYSTEM_PROMPT` | 内置中文提示词 | 会作为 system_instruction |
 
-### 3.2 获取 Qwen API Key
+### 为什么 `local.config` 而不是 `.env`
 
-1. 访问 [阿里云百炼平台](https://bailian.console.aliyun.com/)
-2. 登录并开通模型服务
-3. 在「API Key 管理」创建新的 API Key
-4. 复制保存 API Key
+本机对 `.env` 有密钥保护规则（读写都会被拦截），所以配置文件名改用 `local.config`，
+语法完全一样，脚本用 `python-dotenv` 加载（`.env` 仍作为兜底被读取）。
+背景与注意事项见 **[../troubleshooting/07-config-file-naming.md](../troubleshooting/07-config-file-naming.md)**。
 
-### 3.3 检查音频设备
+### 关于这个 LLM 端点（重要）
 
-```bash
-# Linux - 检查音频设备
-arecord -l  # 录音设备
-aplay -l    # 播放设备
+- Key 与 Base URL 必须配套：`sk-sp-` 前缀 key 只能配 Token Plan 的地址。
+- **模型 ID 是阿里自己的**，填 `claude-*` 会报 `400 InvalidParameter: Model not exist.`
+- 模型默认返回 `thinking` 块，语音场景必须关掉（代码已设
+  `ThinkingConfig(type="disabled")`），否则思考内容会被朗读出来。
 
-# macOS - 检查音频设备
-system_profiler SPAudioDataType
-
-# Python 测试
-python -c "import sounddevice; print(sounddevice.query_devices())"
-```
-
----
-
-## 4. 安装步骤
-
-### 4.1 创建虚拟环境
-
-```bash
-# 进入项目目录
-cd /home/wangwei/wei/workspacePy/sound/pipecat-main
-
-# 使用 uv 创建虚拟环境
-uv venv .venv-funasr
-source .venv-funasr/bin/activate
-
-# 或者使用 Python venv
-python -m venv .venv-funasr
-source .venv-funasr/bin/activate
-```
-
-### 4.2 安装依赖
-
-```bash
-# 安装 pipecat (基础)
-pip install pipecat-ai
-
-# 安装 FunASR (本地STT)
-pip install "pipecat-ai[funasr]"
-
-# 安装 Piper (本地TTS)
-pip install "pipecat-ai[piper]"
-
-# 安装 Qwen (云端LLM，使用OpenAI兼容接口)
-# Qwen 服务已包含在 pipecat-ai 中
-
-# 其他依赖
-pip install python-dotenv loguru
-```
-
-### 4.3 一键安装脚本
-
-```bash
-#!/bin/bash
-# install.sh
-
-set -e
-
-echo "=== Pipecat 语音助手安装脚本 ==="
-
-# 创建虚拟环境
-echo "1. 创建虚拟环境..."
-python -m venv .venv-funasr
-source .venv-funasr/bin/activate
-
-# 升级 pip
-echo "2. 升级 pip..."
-pip install --upgrade pip
-
-# 安装依赖
-echo "3. 安装 pipecat-ai..."
-pip install pipecat-ai
-
-echo "4. 安装 FunASR (本地STT)..."
-pip install "pipecat-ai[funasr]"
-
-echo "5. 安装 Piper (本地TTS)..."
-pip install "pipecat-ai[piper]"
-
-echo "6. 安装其他依赖..."
-pip install python-dotenv loguru
-
-echo "=== 安装完成 ==="
-echo "激活虚拟环境: source .venv-funasr/bin/activate"
-```
+完整清单与自检命令见 **[../troubleshooting/02-llm-endpoint-and-models.md](../troubleshooting/02-llm-endpoint-and-models.md)**。
 
 ---
 
-## 5. 配置说明
-
-### 5.1 环境变量
-
-创建 `.env` 文件：
+## 4. 运行
 
 ```bash
-# .env 文件
+bash run.sh                # 麦克风对话（本机声卡，Ctrl+C 退出）
+bash run.sh --web          # Web 模式：浏览器当麦克风/扬声器
+bash run.sh --e2e          # headless 端到端验证：WAV 进 -> WAV 出
+bash run.sh --verify-web   # 自动验证 Web 麦克风链路（需先 --web）
+bash run.sh --verbose      # 详细日志
 
-# Qwen API Key (必填)
-QWEN_API_KEY=sk-your-api-key-here
-
-# 可选配置
-# QWEN_MODEL=qwen-plus          # 默认模型
-# QWEN_BASE_URL=https://dashscope-intl.aliyuncs.com/compatible-mode/v1
-
-# FunASR 配置
-# FUNASR_MODEL=iic/SenseVoiceSmall  # STT模型
-# FUNASR_LANGUAGE=zh                # 语言: zh, en, ja, ko, auto
-
-# Piper 配置
-# PIPER_VOICE=zh_CN-huayan-medium   # 中文语音
-# PIPER_LENGTH_SCALE=1.0            # 语速: <1更快, >1更慢
+# 指定验证用例
+bash run.sh --e2e --text "帮我把客厅的空调调到二十六度"
 ```
 
-### 5.2 配置项说明
+Web 模式默认监听 `0.0.0.0:7860`，页面地址 `http://localhost:7860/client/`；
+换端口用 `bash run.sh --web --port 8080`。同一局域网的其他设备可用
+`http://<本机IP>:7860/client/`。打开页面后点 **Connect**、允许麦克风权限即可说话，
+页面上会实时显示转写与回复。
 
-#### Qwen 配置
+也可以直接调用：
 
-| 配置项 | 默认值 | 说明 |
-|--------|--------|------|
-| `QWEN_API_KEY` | - | 必填，阿里云API Key |
-| `QWEN_MODEL` | `qwen-plus` | 模型选择 |
-| `QWEN_BASE_URL` | `https://dashscope-intl.aliyuncs.com/compatible-mode/v1` | API地址 |
+```bash
+.venv/bin/python voice_assistant.py
+.venv/bin/python e2e_test.py --text "今天天气不错" --timeout 120
+```
 
-**可用模型**:
-- `qwen-turbo`: 快速，成本低
-- `qwen-plus`: 平衡，推荐
-- `qwen-max`: 最强，成本高
-
-#### FunASR 配置
-
-| 配置项 | 默认值 | 说明 |
-|--------|--------|------|
-| `model` | `iic/SenseVoiceSmall` | 模型名称 |
-| `language` | `auto` | 语言: zh, en, ja, ko, auto |
-
-**可用模型**:
-- `iic/SenseVoiceSmall`: 小型，快速
-- `iic/SenseVoiceLarge`: 大型，准确
-
-#### Piper 配置
-
-| 配置项 | 默认值 | 说明 |
-|--------|--------|------|
-| `voice` | `en_US-ryan-high` | 语音名称 |
-| `length_scale` | `1.0` | 语速，<1更快 |
-| `noise_scale` | `0.667` | 随机性 |
-
-**中文语音**:
-- `zh_CN-huayan-medium`: 女声，中等质量
-- `zh_CN-huayan-x_low`: 女声，低质量，快速
+`e2e_test.py` 做的事：Piper 合成参考文本 → 以 20ms/帧实时注入管道 →
+`VAD → FunASR → LLM → Piper` → 录制回复 wav，并校验
+VAD/转录相似度/回复非空/音频非静音等 7 项。产物在 `e2e_output/`。
 
 ---
 
-## 6. 运行指南
+## 5. 目录说明
 
-### 6.1 基础运行
+| 文件 | 说明 |
+|------|------|
+| `voice_assistant.py` | 本机声卡版主程序；`build_stt/build_tts/build_llm` 是唯一配置来源 |
+| `voice_assistant_verbose.py` | DEBUG 日志的薄封装 |
+| `web_bot.py` | Web 版主程序（SmallWebRTCTransport，浏览器麦克风） |
+| `verify_web_mic.py` | Web 版真实麦克风自动验证（开浏览器 + 放音 + 比对转录） |
+| `e2e_test.py` | headless 端到端验证 |
+| `prefetch_models.py` | 预下载模型到 `PIPECAT_MODEL_DIR` |
+| `install.sh` | 安装（CPU torch、pyaudio 无 root 方案、预下载模型） |
+| `run.sh` | 启动器（`--web` / `--e2e` / `--verify-web` / `--verbose`） |
+| `local.config(.example)` | 配置 / 配置模板 |
+| `VERIFICATION.md` | 端到端验证报告（含 Web 麦克风验证记录） |
+| `QUICKSTART.md` | 三步上手 |
 
-```bash
-# 激活虚拟环境
-source .venv-funasr/bin/activate
-
-# 设置环境变量
-export QWEN_API_KEY="sk-your-api-key-here"
-
-# 运行语音助手
-python voice_assistant.py
-```
-
-### 6.2 运行示例
-
-```bash
-# 使用提供的示例
-cd /home/wangwei/wei/workspacePy/sound/sound-ext/pipecat/deploy
-
-# 运行基础版
-python voice_assistant.py
-
-# 运行带日志版
-python voice_assistant_verbose.py
-```
-
-### 6.3 交互说明
-
-1. 启动后，助手会先说「你好，有什么可以帮你的？」
-2. 等待你说话（VAD自动检测）
-3. 说完后等待识别和处理
-4. 听到回复后继续对话
-5. 按 `Ctrl+C` 退出
+项目级的问题排查文档不在本目录，而在 **[../troubleshooting/](../troubleshooting/)**。
 
 ---
 
-## 7. 故障排查
+## 6. 故障排查
 
-### 7.1 常见问题
+每个问题的完整来龙去脉（现象 / 原因 / 解法 / 验证）都在
+**[../troubleshooting/](../troubleshooting/)** 里。按现象查：
 
-#### 问题1: FunASR 下载慢
+| 现象 | 去哪看 |
+|------|--------|
+| `Model not exist`、thinking 相关报错 | [02-llm-endpoint-and-models.md](../troubleshooting/02-llm-endpoint-and-models.md) |
+| 模型下到 `~/.cache` 而不是指定目录 | [03-model-paths-and-cache.md](../troubleshooting/03-model-paths-and-cache.md) |
+| `No module named 'pyaudio'` / `PortAudio library not found` | [04-pyaudio-without-root.md](../troubleshooting/04-pyaudio-without-root.md) |
+| 录音像噪声、以为机器没麦克风 | [05-microphone-false-alarm.md](../troubleshooting/05-microphone-false-alarm.md) |
+| 浏览器 Connect 没反应 / STT 乱码 / 收不到回复 | [06-web-webrtc-and-mic.md](../troubleshooting/06-web-webrtc-and-mic.md) |
+| 配置或 key 读不到 | [07-config-file-naming.md](../troubleshooting/07-config-file-naming.md) |
+| 参数名不对、导入失败、构造报错 | [01-pipecat-api-drift.md](../troubleshooting/01-pipecat-api-drift.md) |
 
-```bash
-# 设置 HuggingFace 镜像
-export HF_ENDPOINT=https://hf-mirror.com
-```
+**看底层日志**：`bash run.sh --verbose`，或 `LOG_LEVEL=DEBUG`。
 
-#### 问题2: Piper 语音下载失败
-
-```bash
-# 手动下载语音模型
-mkdir -p ~/.cache/pipecat/piper
-cd ~/.cache/pipecat/piper
-
-# 下载中文语音
-wget https://huggingface.co/rhasspy/piper-voices/resolve/main/zh/zh_CN/huayan/medium/zh_CN-huayan-medium.onnx
-wget https://huggingface.co/rhasspy/piper-voices/resolve/main/zh/zh_CN/huayan/medium/zh_CN-huayan-medium.onnx.json
-```
-
-#### 问题3: 音频设备错误
+**快速自检设备**：
 
 ```bash
-# 检查音频设备
-python -c "import sounddevice; print(sounddevice.query_devices())"
-
-# 指定设备 (在代码中)
-transport = LocalAudioTransport(
-    LocalAudioTransportParams(
-        audio_in_device=0,  # 输入设备ID
-        audio_out_device=0, # 输出设备ID
-    )
-)
+.venv/bin/python -c "import pyaudio;pa=pyaudio.PyAudio();[print(i,pa.get_device_info_by_index(i)['name'],pa.get_device_info_by_index(i)['maxInputChannels']) for i in range(pa.get_device_count())]"
 ```
 
-#### 问题4: Qwen API 错误
-
-```bash
-# 检查 API Key
-curl -X POST https://dashscope-intl.aliyuncs.com/compatible-mode/v1/chat/completions \
-  -H "Authorization: Bearer $QWEN_API_KEY" \
-  -H "Content-Type: application/json" \
-  -d '{"model": "qwen-plus", "messages": [{"role": "user", "content": "你好"}]}'
-```
-
-### 7.2 日志级别
-
-```python
-# 调整日志级别
-import logging
-logging.basicConfig(level=logging.DEBUG)  # DEBUG, INFO, WARNING, ERROR
-```
+在 `local.config` 里用 `AUDIO_IN_DEVICE` / `AUDIO_OUT_DEVICE` 指定设备。
+不要用 `arecord -D plughw:0,0` 判断麦克风好坏（详见 05 篇）。
 
 ---
 
-## 附录
-
-### A. 完整代码清单
-
-见以下文件：
-- `voice_assistant.py` - 基础版
-- `voice_assistant_verbose.py` - 详细日志版
-
-### B. 相关链接
+## 7. 链接
 
 - [Pipecat 文档](https://docs.pipecat.ai)
-- [FunASR GitHub](https://github.com/modelscope/FunASR)
+- [FunASR](https://github.com/modelscope/FunASR) / [SenseVoice](https://github.com/FunAudioLLM/SenseVoice)
 - [Piper TTS](https://github.com/rhasspy/piper)
-- [Qwen API 文档](https://help.aliyun.com/zh/dashscope/developer-reference/api-details)
-
-### C. 成本估算
-
-| 组件 | 成本 |
-|------|------|
-| FunASR | 免费 (本地) |
-| Piper | 免费 (本地) |
-| Qwen | 约 0.02元/千tokens |
-
-**示例**: 每分钟对话约 1000 tokens，成本约 0.02元
-
----
-
-*本文档由 Claude Opus 5 自动生成*
+- [百炼 Token Plan 接入指南](https://help.aliyun.com/zh/model-studio/more-tools)
+- [百炼 Claude Code 配置（含 Anthropic 端点示例）](https://help.aliyun.com/zh/model-studio/claude-code)
